@@ -47,6 +47,7 @@
 #include <openvpn/transport/client/udpcli.hpp>
 #include <openvpn/transport/client/tcpcli.hpp>
 #include <openvpn/transport/client/httpcli.hpp>
+#include <openvpn/transport/client/sockscli.hpp>
 #include <openvpn/transport/altproxy.hpp>
 #include <openvpn/transport/dco.hpp>
 #include <openvpn/client/cliproto.hpp>
@@ -164,6 +165,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
         ClientEvent::Queue::Ptr cli_events;
         ProtoContextCompressionOptions::Ptr proto_context_options;
         HTTPProxyTransport::Options::Ptr http_proxy_options;
+        SocksProxyTransport::Options::Ptr socks_proxy_options;
         bool alt_proxy = false;
         bool synchronous_dns_lookup = false;
         int default_key_direction = -1;
@@ -205,6 +207,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
           tcp_queue_limit(64),
           proto_context_options(config.proto_context_options),
           http_proxy_options(config.http_proxy_options),
+          socks_proxy_options(config.socks_proxy_options),
 #ifdef OPENVPN_GREMLIN
           gremlin_config(config.gremlin_config),
 #endif
@@ -280,6 +283,13 @@ class ClientOptions : public RC<thread_unsafe_refcount>
         if (!http_proxy_options)
             http_proxy_options = HTTPProxyTransport::Options::parse(opt);
 
+        // If SOCKS proxy parameters are not supplied by API, try to get them from config
+        if (!socks_proxy_options)
+            socks_proxy_options = SocksProxyTransport::Options::parse(opt);
+
+        if (http_proxy_options && socks_proxy_options)
+            throw option_error(ERR_INVALID_CONFIG, "http-proxy and socks-proxy are mutually exclusive");
+
         // load remote list
         if (config.remote_override)
         {
@@ -303,7 +313,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
 
         // process protocol override, should be called after set_enable_cache
         remote_list->handle_proto_override(config.clientconf.proto_override,
-                                           http_proxy_options || (alt_proxy && alt_proxy->requires_tcp()));
+                                           http_proxy_options || socks_proxy_options || (alt_proxy && alt_proxy->requires_tcp()));
 
         // process remote-random
         if (opt.exists("remote-random"))
@@ -325,6 +335,11 @@ class ClientOptions : public RC<thread_unsafe_refcount>
         {
             remote_list->set_enable_cache(false); // remote server addresses will be resolved by proxy
             http_proxy_options->proxy_server_set_enable_cache(config.clientconf.tunPersist);
+        }
+        else if (socks_proxy_options)
+        {
+            remote_list->set_enable_cache(false); // remote server addresses will be resolved by proxy
+            socks_proxy_options->proxy_server_set_enable_cache(config.clientconf.tunPersist);
         }
 
         check_for_incompatible_options(opt);
@@ -602,6 +617,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
     // If those options are present, dco cannot be used
     inline static std::unordered_set<std::string> dco_incompatible_opts = {
         "http-proxy",
+        "socks-proxy",
         "compress",
         "comp-lzo"};
 
@@ -793,7 +809,6 @@ class ClientOptions : public RC<thread_unsafe_refcount>
         "msg-channel", /* (Windows service in v2) */
         "ping-timer-rem",
         "single-session", /* This option is quite obscure but changes behaviour enough to not ignore it */
-        "socks-proxy",
         "status",
         "status-version",
         "syslog",
@@ -1608,6 +1623,21 @@ class ClientOptions : public RC<thread_unsafe_refcount>
 #endif
             transport_factory = httpconf;
         }
+        else if (socks_proxy_options)
+        {
+            if (!transport_protocol.is_tcp())
+                throw option_error(ERR_INVALID_CONFIG, "internal error: no TCP server entries for SOCKS proxy transport");
+
+            // SOCKS proxy transport
+            SocksProxyTransport::ClientConfig::Ptr socksconf = SocksProxyTransport::ClientConfig::new_obj();
+            socksconf->remote_list = remote_list;
+            socksconf->frame = frame;
+            socksconf->stats = cli_stats;
+            socksconf->socket_protect = socket_protect;
+            socksconf->local_bind = local_bind;
+            socksconf->socks_options = socks_proxy_options;
+            transport_factory = socksconf;
+        }
         else
         {
             if (transport_protocol.is_udp())
@@ -1678,6 +1708,7 @@ class ClientOptions : public RC<thread_unsafe_refcount>
     unsigned int tcp_queue_limit;
     ProtoContextCompressionOptions::Ptr proto_context_options;
     HTTPProxyTransport::Options::Ptr http_proxy_options;
+    SocksProxyTransport::Options::Ptr socks_proxy_options;
 #ifdef OPENVPN_GREMLIN
     Gremlin::Config::Ptr gremlin_config;
 #endif
